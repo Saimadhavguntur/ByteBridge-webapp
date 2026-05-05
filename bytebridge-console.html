@@ -629,11 +629,10 @@
       </div>
     </div>
     <div class="connect-title">Connect to ESP32</div>
-    <div class="connect-sub">Establish a serial connection to your ESP32 gateway device. Make sure the device is plugged in via USB before connecting.</div>
+    <div class="connect-sub">Establish a serial connection to your ESP32 gateway device. The console will automatically detect your Hardware MAC address upon connection.</div>
 
-    <div class="field-group">
-      <label class="field-label" for="deviceIdInput">Your Device ID</label>
-      <input class="field-input" id="deviceIdInput" type="text" placeholder="e.g. PC1, LAPTOP-A" maxlength="20" />
+    <div class="field-group" style="display:none">
+      <input class="field-input" id="deviceIdInput" type="text" value="Gateway" />
     </div>
 
     <div class="field-group">
@@ -696,8 +695,8 @@
 
     <div class="sidebar-bottom">
       <div class="device-info">
-        <div class="di-label">My Device ID</div>
-        <div class="di-val" id="sidebarDeviceId">—</div>
+        <div class="di-label">Gateway MAC</div>
+        <div class="di-val" id="sidebarDeviceId">Detecting…</div>
       </div>
       <button class="btn btn-danger btn-sm" onclick="disconnect()">Disconnect</button>
     </div>
@@ -785,10 +784,8 @@
     <div class="panel-title"><span>⚙️</span> Settings</div>
     <button class="panel-close" onclick="closePanel('settings')">✕</button>
 
-    <div class="field-group">
-      <label class="field-label">My Device ID</label>
-      <input class="field-input" id="settingsDeviceId" type="text" placeholder="e.g. PC1" maxlength="20" />
-      <div style="font-size:11px;color:var(--text-2);margin-top:6px;">Used as the FROM field in outgoing messages.</div>
+    <div class="field-group" style="display:none">
+      <input class="field-input" id="settingsDeviceId" type="text" />
     </div>
 
     <div class="field-group">
@@ -819,6 +816,8 @@ let deviceId = localStorage.getItem('bb_deviceId') || 'PC1';
 let contacts = JSON.parse(localStorage.getItem('bb_contacts') || '[]');
 let selectedContact = { name: 'Broadcast', mac: 'FF:FF:FF:FF:FF:FF', idx: -1 };
 let rawLogOpen = false;
+let messages = []; 
+let gatewayMac = 'Detecting…';
 let serialBuffer = '';
 
 /* ─── Init ─── */
@@ -951,11 +950,19 @@ async function readLoop() {
   }
 }
 
-/* ─── Buffer processor: extract messages between <> ... <> ─── */
+/* ─── Buffer processor: extract messages and detect Gateway MAC ─── */
 function processBuffer() {
-  // Expecting: <> FROM:<x> TO:<y> MSG:<msg> <>
-  const START = '<>';
-  const END = '<>';
+  // Detect Gateway MAC: "Gateway MAC: XX:XX:XX:XX:XX:XX"
+  const macMatch = serialBuffer.match(/Gateway MAC:\s*(([0-9A-F]{2}:){5}[0-9A-F]{2})/i);
+  if (macMatch) {
+    gatewayMac = macMatch[1].toUpperCase();
+    deviceId = gatewayMac;
+    document.getElementById('sidebarDeviceId').textContent = gatewayMac;
+    // We don't clear the buffer yet, just extract this info
+  }
+
+  const START = '<<INCOMING>>';
+  const END = '<<END>>';
 
   let startIdx;
   while ((startIdx = serialBuffer.indexOf(START)) !== -1) {
@@ -968,6 +975,7 @@ function processBuffer() {
     }
     const raw = serialBuffer.slice(afterStart, endIdx).trim();
     serialBuffer = serialBuffer.slice(endIdx + END.length);
+    logRaw('[DEBUG] Found block, parsing...', 'raw-sys');
     parseIncomingMessage(raw);
   }
 
@@ -978,20 +986,24 @@ function processBuffer() {
 /* ─── Parse: FROM:<x> TO:<y> MSG:<text> ─── */
 function parseIncomingMessage(raw) {
   try {
-    const fromMatch = raw.match(/FROM:\s*([^\s]+)/i);
-    const toMatch = raw.match(/TO:\s*([^\s]+)/i);
-    const msgMatch = raw.match(/MSG:\s*(.*)/is);
+    // Advanced regex: match everything between keys, even across newlines
+    // We use lookaheads to stop at the next known key (TO: or MSG:)
+    const fromMatch = raw.match(/FROM:\s*([\s\S]*?)(?=\s*(?:TO|MSG):|$)/i);
+    const toMatch = raw.match(/TO:\s*([\s\S]*?)(?=\s*(?:FROM|MSG):|$)/i);
+    const msgMatch = raw.match(/MSG:\s*([\s\S]*)$/i);
 
     if (!fromMatch || !msgMatch) {
-      logRaw('[PARSE FAIL] ' + raw, 'raw-sys');
+      logRaw('[PARSE FAIL] Content: ' + raw.replace(/[\r\n]+/g, ' '), 'raw-sys');
       return;
     }
 
-    const from = fromMatch[1].trim();
-    const to = toMatch ? toMatch[1].trim() : '?';
+    // Clean MAC addresses: remove ALL whitespace/newlines to reconstruct split addresses
+    const from = fromMatch[1].replace(/[\s\r\n]+/g, '').toUpperCase();
+    const to = toMatch ? toMatch[1].replace(/[\s\r\n]+/g, '').toUpperCase() : 'FF:FF:FF:FF:FF:FF';
     const msg = msgMatch[1].trim();
 
-    addMessage({ from, to, msg, direction: 'recv' });
+    logRaw(`[PARSED] From:${from} To:${to} Msg:${msg}`, 'raw-sys');
+    addMessage({ from, to, msg, direction: 'recv', store: true });
   } catch (err) {
     logRaw('[PARSE ERR] ' + err.message, 'raw-sys');
   }
@@ -1009,7 +1021,7 @@ async function sendMessage() {
     const encoded = new TextEncoder().encode(formatted);
     await writer.write(encoded);
     logRaw(formatted.trim(), 'raw-out');
-    addMessage({ from: deviceId, to: selectedContact.mac, msg, direction: 'sent' });
+    addMessage({ from: deviceId, to: selectedContact.mac, msg, direction: 'sent', store: true });
     input.value = '';
     autoResize(input);
   } catch (err) {
@@ -1022,7 +1034,41 @@ async function sendMessage() {
 }
 
 /* ─── Chat UI ─── */
-function addMessage({ from, to, msg, direction }) {
+function addMessage({ from, to, msg, direction, store = true }) {
+  // Normalize MACs for reliable comparison
+  const normFrom = from.trim().toUpperCase();
+  const normTo = to.trim().toUpperCase();
+  const normSelected = selectedContact.mac.toUpperCase();
+
+  // If we receive a message from an unknown contact, add them automatically
+  if (direction === 'recv' && normFrom !== 'FF:FF:FF:FF:FF:FF') {
+    if (!lookupName(normFrom)) {
+      contacts.push({ name: 'New Contact (' + normFrom.slice(-5) + ')', mac: normFrom });
+      renderContacts();
+      logRaw('[SYS] Auto-added contact: ' + normFrom, 'raw-sys');
+    }
+  }
+
+  if (store) {
+    messages.push({ from: normFrom, to: normTo, msg, direction, ts: new Date() });
+  }
+
+  // Only append to DOM if it belongs to the current view
+  const isBroadcast = normSelected === 'FF:FF:FF:FF:FF:FF';
+  const belongsHere = isBroadcast 
+    ? (normTo === 'FF:FF:FF:FF:FF:FF')
+    : (isMatch(normFrom, selectedContact) || isMatch(normTo, selectedContact));
+
+  if (belongsHere) {
+    appendMessageToDOM({ from: normFrom, to: normTo, msg, direction });
+  } else if (direction === 'recv') {
+    // DIAGNOSTIC: Show message even if it belongs to another contact
+    const targetName = lookupName(normFrom) || normFrom;
+    addSysMsg(`Received msg for ${normTo} (from ${targetName})`, 'raw-sys');
+  }
+}
+
+function appendMessageToDOM({ from, to, msg, direction }) {
   const body = document.getElementById('chatBody');
   const empty = document.getElementById('chatEmpty');
   if (empty) empty.remove();
@@ -1046,6 +1092,32 @@ function addMessage({ from, to, msg, direction }) {
   body.scrollTop = body.scrollHeight;
 }
 
+function renderMessages() {
+  const body = document.getElementById('chatBody');
+  body.innerHTML = '';
+  
+  const normSelected = selectedContact.mac.toUpperCase();
+  const isBroadcast = normSelected === 'FF:FF:FF:FF:FF:FF';
+
+  const filtered = messages.filter(m => {
+    const mFrom = m.from.toUpperCase();
+    const mTo = m.to.toUpperCase();
+    if (isBroadcast) return mTo === 'FF:FF:FF:FF:FF:FF';
+    return (isMatch(mFrom, selectedContact) || isMatch(mTo, selectedContact));
+  });
+
+  if (filtered.length === 0) {
+    body.innerHTML = `<div class="chat-empty" id="chatEmpty">
+      <div class="chat-empty-icon">${isBroadcast ? '📡' : '👤'}</div>
+      <strong>No messages here</strong>
+      <span>Start transmitting to see them here</span>
+    </div>`;
+    return;
+  }
+
+  filtered.forEach(m => appendMessageToDOM(m));
+}
+
 function addSysMsg(text, type = '') {
   const body = document.getElementById('chatBody');
   const div = document.createElement('div');
@@ -1056,12 +1128,17 @@ function addSysMsg(text, type = '') {
 }
 
 function clearChat() {
-  const body = document.getElementById('chatBody');
-  body.innerHTML = `<div class="chat-empty" id="chatEmpty">
-    <div class="chat-empty-icon">📡</div>
-    <strong>Chat cleared</strong>
-    <span>Select a contact and start transmitting</span>
-  </div>`;
+  const normSelected = selectedContact.mac.toUpperCase();
+  const isBroadcast = normSelected === 'FF:FF:FF:FF:FF:FF';
+
+  // Only clear messages for the current view
+  messages = messages.filter(m => {
+    const mFrom = m.from.toUpperCase();
+    const mTo = m.to.toUpperCase();
+    if (isBroadcast) return mTo !== 'FF:FF:FF:FF:FF:FF';
+    return (!isMatch(mFrom, selectedContact) && !isMatch(mTo, selectedContact));
+  });
+  renderMessages();
 }
 
 /* ─── Contacts ─── */
@@ -1113,11 +1190,21 @@ function selectContact(c, idx) {
     avEl.style.fontFamily = 'var(--font-display)'; avEl.style.fontSize = '14px'; avEl.style.fontWeight = '700';
     avEl.textContent = initials(c.name);
   }
+
+  renderMessages(); // New: Filter chat view
 }
 
-function lookupName(mac) {
-  const c = contacts.find(c => c.mac.toUpperCase() === mac.toUpperCase());
+function lookupName(id) {
+  const upId = id.toUpperCase();
+  const c = contacts.find(c => c.mac.toUpperCase() === upId || c.name.toUpperCase() === upId);
   return c ? c.name : null;
+}
+
+function isMatch(id, contact) {
+  const upId = id.toUpperCase();
+  const cMac = contact.mac.toUpperCase();
+  const cName = contact.name.toUpperCase();
+  return upId === cMac || upId === cName;
 }
 
 function openPanel(name) {
@@ -1176,9 +1263,8 @@ function renderSettingsContacts() {
 function saveSettings() {
   const id = document.getElementById('settingsDeviceId').value.trim();
   if (!id) { toast('Device ID cannot be empty', 'error'); return; }
-  deviceId = id;
-  localStorage.setItem('bb_deviceId', deviceId);
-  document.getElementById('sidebarDeviceId').textContent = deviceId;
+  gatewayMac = id;
+  document.getElementById('sidebarDeviceId').textContent = gatewayMac;
   closePanel('settings');
   toast('Settings saved!', 'success');
 }
