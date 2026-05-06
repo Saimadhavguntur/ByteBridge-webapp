@@ -599,6 +599,59 @@
     display: inline-block;
   }
 
+  /* Attachment & Previews */
+  .attach-btn {
+    width: 44px; height: 44px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 20px; color: var(--text-2);
+    cursor: pointer; transition: all var(--transition);
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+  }
+  .attach-btn:hover { color: var(--accent); background: var(--bg-3); border-color: var(--bg-4); }
+
+  .preview-bar {
+    display: none; align-items: center; gap: 12px;
+    padding: 12px; background: var(--bg-2);
+    border: 1px solid var(--bg-4); border-bottom: none;
+    border-radius: var(--radius) var(--radius) 0 0;
+    animation: fadeUp 0.2s ease;
+  }
+  .preview-bar.active { display: flex; }
+  .preview-thumb {
+    width: 40px; height: 40px; border-radius: 4px;
+    object-fit: cover; background: var(--bg-3);
+    border: 1px solid var(--bg-4);
+  }
+  .preview-info { flex: 1; min-width: 0; }
+  .preview-name { font-size: 12px; font-weight: 600; color: var(--text-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .preview-size { font-size: 10px; color: var(--text-2); }
+  .preview-clear {
+    width: 24px; height: 24px; border-radius: 50%;
+    background: var(--bg-3); color: var(--text-2);
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; font-size: 14px;
+  }
+  .preview-clear:hover { background: var(--danger); color: white; }
+
+  /* Rich Messages */
+  .msg-img-container { margin-top: 8px; border-radius: var(--radius-sm); overflow: hidden; border: 1px solid var(--bg-4); background: #000; cursor: pointer; }
+  .msg-img { max-width: 100%; display: block; max-height: 300px; transition: transform 0.3s ease; }
+  .msg-img:hover { transform: scale(1.02); }
+
+  .msg-file-card {
+    margin-top: 8px; padding: 12px;
+    background: var(--bg-3); border: 1px solid var(--bg-4);
+    border-radius: var(--radius-sm);
+    display: flex; align-items: center; gap: 12px;
+    text-decoration: none; color: inherit;
+    transition: all var(--transition);
+  }
+  .msg-file-card:hover { border-color: var(--accent); background: var(--accent-glow); }
+  .msg-file-icon { font-size: 24px; }
+  .msg-file-name { font-size: 12px; font-weight: 600; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .msg-file-size { font-size: 10px; color: var(--text-2); }
+
   /* Tooltip */
   [data-tip] { position: relative; }
   [data-tip]:hover::after {
@@ -729,12 +782,26 @@
     <!-- Input area -->
     <div class="chat-input-area">
       <div class="chat-input-wrap">
+        <!-- Preview Bar -->
+        <div class="preview-bar" id="previewBar">
+          <img src="" id="previewThumb" class="preview-thumb" style="display:none">
+          <div id="previewIcon" class="msg-file-icon" style="display:none">📄</div>
+          <div class="preview-info">
+            <div class="preview-name" id="previewName">filename.ext</div>
+            <div class="preview-size" id="previewSize">0 KB</div>
+          </div>
+          <div class="preview-clear" onclick="clearAttachment()" title="Remove attachment">✕</div>
+        </div>
+
         <textarea class="chat-input" id="msgInput" rows="1"
           placeholder="Type a message… (Enter to send, Shift+Enter for newline)"
           oninput="autoResize(this)"
           onkeydown="handleKey(event)"
           disabled></textarea>
       </div>
+
+      <input type="file" id="fileInput" style="display:none" onchange="handleFileSelect(this)">
+      <button class="attach-btn" id="attachBtn" onclick="document.getElementById('fileInput').click()" title="Attach image or document" disabled>📎</button>
       <button class="send-btn" id="sendBtn" onclick="sendMessage()" disabled title="Send">➤</button>
     </div>
   </main>
@@ -819,6 +886,7 @@ let rawLogOpen = false;
 let messages = []; 
 let gatewayMac = 'Detecting…';
 let serialBuffer = '';
+let currentAttachment = null; // { name, type, size, data }
 
 /* ─── Init ─── */
 window.addEventListener('DOMContentLoaded', () => {
@@ -880,6 +948,7 @@ async function connectSerial() {
     document.getElementById('sidebarDeviceId').textContent = deviceId;
     document.getElementById('msgInput').disabled = false;
     document.getElementById('sendBtn').disabled = false;
+    document.getElementById('attachBtn').disabled = false;
     renderContacts();
     selectContact({ name: 'Broadcast', mac: 'FF:FF:FF:FF:FF:FF' }, -1);
     addSysMsg('Connected at ' + baud + ' baud', 'success');
@@ -904,6 +973,8 @@ async function disconnect() {
   setStatus(false);
   document.getElementById('msgInput').disabled = true;
   document.getElementById('sendBtn').disabled = true;
+  document.getElementById('attachBtn').disabled = true;
+  clearAttachment();
   addSysMsg('Disconnected');
   // go back to connect screen
   document.getElementById('appScreen').classList.remove('active');
@@ -983,6 +1054,97 @@ function processBuffer() {
   if (serialBuffer.length > 8192) serialBuffer = serialBuffer.slice(-4096);
 }
 
+/* ─── File Handling ─── */
+function handleFileSelect(input) {
+  const file = input.files[0];
+  if (!file) return;
+
+  const reader = new FileReader();
+  reader.onload = async (e) => {
+    let data = e.target.result;
+    
+    // Compression for images
+    if (file.type.startsWith('image/')) {
+      data = await compressImage(data);
+    }
+
+    currentAttachment = {
+      name: file.name,
+      type: file.type,
+      size: Math.round(data.length * 0.75), // rough estimate of original size from base64
+      data: data
+    };
+
+    showPreview();
+  };
+  reader.readAsDataURL(file);
+}
+
+function showPreview() {
+  const bar = document.getElementById('previewBar');
+  const thumb = document.getElementById('previewThumb');
+  const icon = document.getElementById('previewIcon');
+  const name = document.getElementById('previewName');
+  const size = document.getElementById('previewSize');
+
+  bar.classList.add('active');
+  name.textContent = currentAttachment.name;
+  size.textContent = (currentAttachment.size / 1024).toFixed(1) + ' KB';
+
+  if (currentAttachment.type.startsWith('image/')) {
+    thumb.src = currentAttachment.data;
+    thumb.style.display = 'block';
+    icon.style.display = 'none';
+  } else {
+    thumb.style.display = 'none';
+    icon.style.display = 'block';
+  }
+  
+  if (currentAttachment.size > 180) {
+    toast('Warning: File exceeds 180 byte limit. It will be truncated.', '');
+  }
+}
+
+function clearAttachment() {
+  currentAttachment = null;
+  document.getElementById('fileInput').value = '';
+  document.getElementById('previewBar').classList.remove('active');
+}
+
+async function compressImage(dataUrl) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      let width = img.width;
+      let height = img.height;
+
+      // Target a very small thumbnail if it's large
+      const maxDim = 80; 
+      if (width > height) {
+        if (width > maxDim) {
+          height *= maxDim / width;
+          width = maxDim;
+        }
+      } else {
+        if (height > maxDim) {
+          width *= maxDim / height;
+          height = maxDim;
+        }
+      }
+
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, width, height);
+      
+      // Use low quality JPEG to save space
+      resolve(canvas.toDataURL('image/jpeg', 0.4));
+    };
+    img.src = dataUrl;
+  });
+}
+
 /* ─── Parse: FROM:<x> TO:<y> MSG:<text> ─── */
 function parseIncomingMessage(raw) {
   try {
@@ -1012,7 +1174,13 @@ function parseIncomingMessage(raw) {
 /* ─── Send ─── */
 async function sendMessage() {
   const input = document.getElementById('msgInput');
-  const msg = input.value.trim();
+  let msg = input.value.trim();
+  
+  if (currentAttachment) {
+    const prefix = currentAttachment.type.startsWith('image/') ? '[IMG]:' : `[DOC:${currentAttachment.name}]:`;
+    msg = prefix + currentAttachment.data;
+  }
+
   if (!msg) return;
   if (!writer) { toast('Not connected', 'error'); return; }
 
@@ -1022,7 +1190,9 @@ async function sendMessage() {
     await writer.write(encoded);
     logRaw(formatted.trim(), 'raw-out');
     addMessage({ from: deviceId, to: selectedContact.mac, msg, direction: 'sent', store: true });
+    
     input.value = '';
+    clearAttachment();
     autoResize(input);
   } catch (err) {
     toast('Send failed: ' + err.message, 'error');
@@ -1079,12 +1249,41 @@ function appendMessageToDOM({ from, to, msg, direction }) {
   const ts = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   const contactName = direction === 'recv' ? (lookupName(from) || from) : 'Me';
 
+  let contentHtml = `<div class="msg-bubble">${escHtml(msg)}</div>`;
+
+  // Detect Rich Content
+  if (msg.startsWith('[IMG]:')) {
+    const data = msg.slice(6);
+    contentHtml = `
+      <div class="msg-bubble">
+        <div class="msg-img-container" onclick="window.open('${data}')">
+          <img src="${data}" class="msg-img" alt="Attached Image">
+        </div>
+      </div>`;
+  } else if (msg.startsWith('[DOC:')) {
+    const endHeader = msg.indexOf(']:');
+    if (endHeader !== -1) {
+      const filename = msg.slice(5, endHeader);
+      const data = msg.slice(endHeader + 2);
+      contentHtml = `
+        <div class="msg-bubble">
+          <a href="${data}" download="${filename}" class="msg-file-card">
+            <div class="msg-file-icon">📄</div>
+            <div style="flex:1;min-width:0;">
+              <div class="msg-file-name">${escHtml(filename)}</div>
+              <div class="msg-file-size">Click to download</div>
+            </div>
+          </a>
+        </div>`;
+    }
+  }
+
   wrapper.innerHTML = `
     <div class="msg-meta">
       <span class="msg-from">${escHtml(contactName)}</span>
       <span>${ts}</span>
     </div>
-    <div class="msg-bubble">${escHtml(msg)}</div>
+    ${contentHtml}
     <div class="msg-routing">${escHtml(from)} → ${escHtml(to)}</div>
   `;
 
