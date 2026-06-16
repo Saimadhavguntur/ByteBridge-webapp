@@ -12,7 +12,7 @@ ByteBridge is a decentralized, offline messaging system that allows you to commu
 
 - **Decentralized Messaging**: No Wi-Fi or Internet required. Uses ESP-NOW (2.4GHz) for direct peer-to-peer communication.
 - **Web Console**: Modern, glassmorphic UI built with HTML5 and Vanilla CSS. No installation required (runs in Chrome/Edge).
-- **Auto-Discovery**: The console automatically detects your hardware MAC address and identifies incoming messages from unknown nodes.
+
 - **Hybrid Support**: Works seamlessly with both ESP32 (Gateway) and ESP8266 (Nodes).
 - **Smart Routing**: Support for both targeted (Private) and Broadcast messages.
 
